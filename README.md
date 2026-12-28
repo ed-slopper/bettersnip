@@ -14,6 +14,8 @@ Press a key, your screen freezes, crop the bit you want, scribble on it, press t
 - **Purple ↑ (Catbox)**: upload it in the background and copy a direct `.png` link
 - **Green ↑ (Imgur)**: copy it, open Imgur's upload page in your browser and paste it in
 
+After a Catbox upload, a message in the bottom right corner shows the link with an **Open link** button. The link is copied too, and "Open last Catbox link" in the tray menu opens it again until you quit.
+
 Anyone with the link can see what you upload, and without an account you can't delete it from Catbox yourself.
 
 While recording, press **Print Screen** again or **Done** to finish. The video goes on your clipboard as a file, so you can paste it straight into a chat, and is saved in `Videos\BetterSnip`. **Discard** throws it away. **Catbox** finishes it, uploads it in the background and copies the link instead. The red outline and the little bar don't show up in the video (on Windows 10 version 2004 or later). There's no sound.

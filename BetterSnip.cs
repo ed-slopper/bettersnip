@@ -52,6 +52,8 @@ class App : ApplicationContext
     KeyPicker picker;
     Recorder recorder;
     System.Windows.Forms.Timer pasteTimer;
+    Notice notice;
+    string lastLink;   // the latest Catbox upload
 
     public App(EventWaitHandle snip)
     {
@@ -62,10 +64,11 @@ class App : ApplicationContext
         snipItem = new ToolStripMenuItem("", null, delegate { Open(); });
         keyItem = new ToolStripMenuItem("Change key...", null, delegate { PickKey(); });
         startupItem = new ToolStripMenuItem("Start with Windows", null, delegate { ToggleStartup(); });
+        var linkItem = new ToolStripMenuItem("Open last Catbox link", null, delegate { OpenLink(lastLink); });
         var menu = new ContextMenuStrip();
-        menu.Items.AddRange(new ToolStripItem[] { snipItem, keyItem, startupItem, new ToolStripSeparator(),
+        menu.Items.AddRange(new ToolStripItem[] { snipItem, linkItem, keyItem, startupItem, new ToolStripSeparator(),
             new ToolStripMenuItem("Quit", null, delegate { ExitThread(); }) });
-        menu.Opening += delegate { startupItem.Checked = StartsWithWindows(); };
+        menu.Opening += delegate { startupItem.Checked = StartsWithWindows(); linkItem.Enabled = lastLink != null; };
 
         tray.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         tray.ContextMenuStrip = menu;
@@ -77,7 +80,23 @@ class App : ApplicationContext
         waiter = ThreadPool.RegisterWaitForSingleObject(snip, delegate { Later(Open); }, null, -1, false);
         string tip = "Press " + KeyName(key) + " to grab your screen.";
         if (TakePrintScreen()) tip += " Windows' own Print Screen shortcut for Snipping Tool is now off.";
-        tray.ShowBalloonTip(3000, "BetterSnip is running", tip, ToolTipIcon.None);
+        Say(3000, "BetterSnip is running", tip, ToolTipIcon.None);
+    }
+
+    // Our own message instead of a Windows notification, because those are often turned off.
+    // Zero milliseconds means it stays until the next message.
+    void Say(int ms, string title, string text, ToolTipIcon icon, string link = null)
+    {
+        if (notice != null) notice.Dispose();
+        notice = new Notice(Screen.FromPoint(Cursor.Position), ms, title, text, icon, link != null);
+        notice.OpenClicked += delegate { OpenLink(link); };
+        notice.Show();
+    }
+
+    void OpenLink(string link)
+    {
+        try { Process.Start(link); }
+        catch (Exception e) { Say(5000, "Couldn't open the link", e.Message, ToolTipIcon.Error); }
     }
 
     void Later(Action a)
@@ -114,13 +133,13 @@ class App : ApplicationContext
         try { overlay = new Overlay(Screen.FromPoint(Cursor.Position).Bounds); }
         catch (Exception e)   // e.g. the lock screen or a UAC prompt is up
         {
-            tray.ShowBalloonTip(4000, "Couldn't grab the screen", e.Message, ToolTipIcon.Error);
+            Say(4000, "Couldn't grab the screen", e.Message, ToolTipIcon.Error);
             return;
         }
         overlay.FormClosed += delegate { overlay.Dispose(); overlay = null; };
         overlay.CopyFailed += delegate
         {
-            tray.ShowBalloonTip(4000, "Couldn't copy", "Another app is using the clipboard. Try again.", ToolTipIcon.Error);
+            Say(4000, "Couldn't copy", "Another app is using the clipboard. Try again.", ToolTipIcon.Error);
         };
         overlay.ImgurClicked += OpenImgur;
         overlay.CatboxClicked += UploadToCatbox;
@@ -140,13 +159,13 @@ class App : ApplicationContext
     void RecordingDone(string path, Exception error, bool upload)
     {
         recorder = null;
-        if (error != null) tray.ShowBalloonTip(5000, "Couldn't record the screen", error.Message, ToolTipIcon.Error);
+        if (error != null) Say(5000, "Couldn't record the screen", error.Message, ToolTipIcon.Error);
         if (path == null) return;
         string saved = "Saved as " + Path.GetFileName(path) + " in Videos\\BetterSnip.";
         bool copied = TryCopy(new DataObject(DataFormats.FileDrop, new[] { path }));
         if (upload) UploadToCatbox(() => Catbox.UploadVideo(path), copied ? "the video is still copied" : "the video is in Videos\\BetterSnip");
-        else if (copied) tray.ShowBalloonTip(4000, "Video copied, ready to paste", saved, ToolTipIcon.None);
-        else tray.ShowBalloonTip(5000, "Video saved, but not copied", saved, ToolTipIcon.Warning);
+        else if (copied) Say(4000, "Video copied, ready to paste", saved, ToolTipIcon.None);
+        else Say(5000, "Video saved, but not copied", saved, ToolTipIcon.Warning);
     }
 
     static bool TryCopy(DataObject data)
@@ -160,7 +179,7 @@ class App : ApplicationContext
     // Uploads in the background and swaps what was copied for its link.
     void UploadToCatbox(Func<string> send, string ifItFails)
     {
-        tray.ShowBalloonTip(2000, "Uploading to Catbox...", "The link will be copied when it's done.", ToolTipIcon.None);
+        Say(0, "Uploading to Catbox...", "The link will show up here when it's done.", ToolTipIcon.None);
         ThreadPool.QueueUserWorkItem(delegate
         {
             string link = null, problem = null;
@@ -168,9 +187,13 @@ class App : ApplicationContext
             catch (Exception e) { problem = e.Message; }
             Later(() =>
             {
-                if (link == null) tray.ShowBalloonTip(5000, "Upload failed, but " + ifItFails, problem, ToolTipIcon.Error);
-                else if (TryCopy(new DataObject(DataFormats.UnicodeText, link))) tray.ShowBalloonTip(4000, "Link copied", link, ToolTipIcon.None);
-                else tray.ShowBalloonTip(10000, "Uploaded, but the link couldn't be copied", link, ToolTipIcon.Warning);
+                if (link == null) Say(5000, "Upload failed, but " + ifItFails, problem, ToolTipIcon.Error);
+                else
+                {
+                    lastLink = link;
+                    bool copied = TryCopy(new DataObject(DataFormats.UnicodeText, link));
+                    Say(20000, copied ? "Uploaded, link copied" : "Uploaded, but the link couldn't be copied", link, copied ? ToolTipIcon.None : ToolTipIcon.Warning, link);
+                }
             });
         });
     }
@@ -182,7 +205,7 @@ class App : ApplicationContext
         try { Process.Start("https://imgur.com/upload"); }
         catch (Exception e)
         {
-            tray.ShowBalloonTip(4000, "Couldn't open Imgur", e.Message, ToolTipIcon.Error);
+            Say(4000, "Couldn't open Imgur", e.Message, ToolTipIcon.Error);
             return;
         }
         PasteIntoImgur();
@@ -207,7 +230,7 @@ class App : ApplicationContext
             timer.Dispose();
             if (pasteTimer == timer) pasteTimer = null;
             if (ready) SendKeys.SendWait("^v");
-            else tray.ShowBalloonTip(5000, "Your snip is copied", "Press Ctrl+V on the Imgur page to upload it.", ToolTipIcon.None);
+            else Say(5000, "Your snip is copied", "Press Ctrl+V on the Imgur page to upload it.", ToolTipIcon.None);
         };
         timer.Start();
     }
@@ -302,6 +325,7 @@ class App : ApplicationContext
             waiter.Unregister(null);
             if (recorder != null) { recorder.Stop(true); recorder.WaitUntilSaved(); }
             if (pasteTimer != null) pasteTimer.Dispose();
+            if (notice != null) notice.Dispose();
             hook.Dispose();
             tray.Dispose();
             ui.Dispose();
@@ -811,7 +835,7 @@ static class Buttons
 {
     public static readonly Color Red = Color.FromArgb(255, 30, 30);
     public static readonly Color Purple = Color.FromArgb(139, 92, 246);
-    static readonly Color Blue = Color.FromArgb(20, 120, 255);
+    public static readonly Color Blue = Color.FromArgb(20, 120, 255);
     static readonly Color Gray = Color.FromArgb(70, 74, 84);
 
     public static float ScaleFor(Rectangle screen) { return Math.Max(1f, Math.Min(screen.Width, screen.Height) / 1080f); }
@@ -923,6 +947,102 @@ static class Buttons
         path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
         path.CloseFigure();
         return path;
+    }
+}
+
+// A message in the bottom right corner. Never takes focus and, like the recording bar, never shows up in a snip or video.
+class Notice : RecordOverlay
+{
+    readonly float scale;
+    readonly string title, text;
+    readonly Color accent;
+    readonly Font titleFont, textFont;
+    readonly RectangleF titleArea, textArea;
+    readonly Rectangle open, close;   // open is empty if there's no link
+    readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+
+    public event Action OpenClicked;
+
+    public Notice(Screen screen, int ms, string title, string text, ToolTipIcon icon, bool link) : base(Rectangle.Empty)
+    {
+        this.title = title;
+        this.text = text;
+        scale = Buttons.ScaleFor(screen.Bounds);
+        accent = icon == ToolTipIcon.Error ? Buttons.Red : icon == ToolTipIcon.Warning ? Color.Orange : Buttons.Blue;
+        titleFont = new Font("Segoe UI", 16 * scale, FontStyle.Bold, GraphicsUnit.Pixel);
+        textFont = new Font("Segoe UI", 14 * scale, GraphicsUnit.Pixel);
+
+        float left = 20 * scale, wide = 320 * scale, y = 14 * scale;
+        using (var g = Graphics.FromHwnd(IntPtr.Zero))
+        {
+            titleArea = new RectangleF(left, y, wide, g.MeasureString(title, titleFont, (int)wide).Height + 1);
+            textArea = new RectangleF(left, titleArea.Bottom + 3 * scale, wide, g.MeasureString(text, textFont, (int)wide).Height + 1);
+        }
+        y = textArea.Bottom;
+        if (link)
+        {
+            open = new Rectangle((int)left, (int)(y + 10 * scale), (int)(110 * scale), (int)(34 * scale));
+            y = open.Bottom;
+        }
+        var size = new Size((int)(384 * scale), (int)(y + 14 * scale));
+        close = new Rectangle((int)(size.Width - 36 * scale), (int)(8 * scale), (int)(28 * scale), (int)(28 * scale));
+        var work = screen.WorkingArea;
+        int gap = (int)(16 * scale);
+        Bounds = new Rectangle(work.Right - gap - size.Width, work.Bottom - gap - size.Height, size.Width, size.Height);
+        BackColor = Color.FromArgb(32, 34, 40);
+        using (var shape = Buttons.Rounded(new Rectangle(Point.Empty, size), 12 * scale)) Region = new Region(shape);
+
+        if (ms == 0) return;
+        timer.Interval = ms;
+        timer.Tick += delegate
+        {
+            if (Bounds.Contains(Cursor.Position)) timer.Interval = 2000;   // still being read
+            else Dispose();
+        };
+        timer.Start();
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        Cursor = open.Contains(e.Location) || close.Contains(e.Location) ? Cursors.Hand : Cursors.Default;
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        bool opening = open.Contains(e.Location);
+        if (!opening && !close.Contains(e.Location)) return;
+        Dispose();
+        if (opening && OpenClicked != null) OpenClicked();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var bar = new SolidBrush(accent)) g.FillRectangle(bar, 0, 0, 6 * scale, Height);
+        g.DrawString(title, titleFont, Brushes.White, titleArea);
+        g.DrawString(text, textFont, Brushes.Gainsboro, textArea);
+        using (var pen = new Pen(Color.Gainsboro, 2 * scale))
+        {
+            var x = Rectangle.Inflate(close, -close.Width / 3, -close.Height / 3);
+            g.DrawLine(pen, x.Left, x.Top, x.Right, x.Bottom);
+            g.DrawLine(pen, x.Left, x.Bottom, x.Right, x.Top);
+        }
+        if (open.IsEmpty) return;
+        using (var fill = new SolidBrush(Buttons.Blue))
+        using (var shape = Buttons.Rounded(open, 7 * scale))
+        using (var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+        {
+            g.FillPath(fill, shape);
+            g.DrawString("Open link", textFont, Brushes.White, open, format);
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { timer.Dispose(); titleFont.Dispose(); textFont.Dispose(); }
+        base.Dispose(disposing);
     }
 }
 
