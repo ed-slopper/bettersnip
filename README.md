@@ -16,6 +16,8 @@ Press a key, your screen freezes, crop the bit you want, scribble on it, press t
 
 After a Catbox upload, a message in the bottom right corner shows the link with an **Open link** button. The link is copied too, and "Open last Catbox link" in the tray menu opens it again until you quit.
 
+If Catbox fails, BetterSnip tries Imgur instead, and the other way around. Each site gets one try, then it stops and tells you why. It can only tell that Imgur failed if the page doesn't open or come to the front within 20 seconds, not if Imgur itself turns the upload down.
+
 Anyone with the link can see what you upload, and without an account you can't delete it from Catbox yourself.
 
 While recording, press **Print Screen** again or **Done** to finish. The video goes on your clipboard as a file, so you can paste it straight into a chat, and is saved in `Videos\BetterSnip`. **Discard** throws it away. **Catbox** finishes it, uploads it in the background and copies the link instead. The red outline and the little bar don't show up in the video (on Windows 10 version 2004 or later). There's no sound.
@@ -42,5 +44,5 @@ It sits in the tray. Right-click it to change the key, start it with Windows, or
 - If your key is Print Screen, BetterSnip checks on launch whether Windows is set to open the Snipping Tool with it, and turns that off. It stays off after you quit. To turn it back on: Settings > Accessibility > Keyboard > "Use the Print screen key to open screen capture".
 - `Win+Shift+S`, `Alt+Print Screen` and `Win+Print Screen` still work as normal.
 - Pictures are never saved to disk; only videos are. Nothing goes online unless you click one of the ↑ buttons.
-- The Imgur button waits for the Imgur page to come to the front, then presses `Ctrl+V` for you. If the page is slow or you switch windows, press `Ctrl+V` there yourself.
+- The Imgur button waits for the Imgur page to come to the front, then presses `Ctrl+V` for you. If the page isn't in front within 20 seconds, it goes to Catbox instead.
 - The key won't work while a program running as administrator is in front, unless BetterSnip is running as administrator too.

@@ -141,8 +141,8 @@ class App : ApplicationContext
         {
             Say(4000, "Couldn't copy", "Another app is using the clipboard. Try again.", ToolTipIcon.Error);
         };
-        overlay.ImgurClicked += OpenImgur;
-        overlay.CatboxClicked += UploadToCatbox;
+        overlay.ImgurClicked += picture => TryImgur(new Upload(picture));
+        overlay.CatboxClicked += picture => TryCatbox(new Upload(picture));
         overlay.RecordClicked += Record;
         overlay.Show();
         overlay.Activate();
@@ -163,7 +163,7 @@ class App : ApplicationContext
         if (path == null) return;
         string saved = "Saved as " + Path.GetFileName(path) + " in Videos\\BetterSnip.";
         bool copied = TryCopy(new DataObject(DataFormats.FileDrop, new[] { path }));
-        if (upload) UploadToCatbox(() => Catbox.UploadVideo(path), copied ? "the video is still copied" : "the video is in Videos\\BetterSnip");
+        if (upload) TryCatbox(new Upload(path));
         else if (copied) Say(4000, "Video copied, ready to paste", saved, ToolTipIcon.None);
         else Say(5000, "Video saved, but not copied", saved, ToolTipIcon.Warning);
     }
@@ -174,45 +174,82 @@ class App : ApplicationContext
         catch (ExternalException) { return false; }
     }
 
-    void UploadToCatbox(Bitmap picture) { UploadToCatbox(() => Catbox.Upload(picture), "the picture is still copied"); }
+    // One picture or video on its way online. If one site fails the other gets a go, once: FirstProblem
+    // is set by the first failure, and a second failure always ends it.
+    class Upload
+    {
+        public readonly Func<string> ToCatbox;
+        public readonly DataObject Copy;   // what gets pasted into Imgur
+        public readonly string IfItFails;
+        public string FirstProblem;
+
+        public Upload(Bitmap picture)
+        {
+            ToCatbox = () => Catbox.Upload(picture);
+            Copy = new DataObject(DataFormats.Bitmap, picture);
+            IfItFails = "Your picture is copied, so you can still paste it.";
+        }
+
+        public Upload(string video)
+        {
+            ToCatbox = () => Catbox.UploadVideo(video);
+            Copy = new DataObject(DataFormats.FileDrop, new[] { video });
+            IfItFails = "Your video is saved in Videos\\BetterSnip.";
+        }
+    }
+
+    // True if the other site should be tried now.
+    bool Failed(Upload upload, string site, string other, string problem)
+    {
+        problem = site + ": " + problem;
+        if (upload.FirstProblem == null)
+        {
+            upload.FirstProblem = problem;
+            Say(0, site + " failed, trying " + other + "...", problem, ToolTipIcon.Warning);
+            return true;
+        }
+        TryCopy(upload.Copy);
+        Say(20000, "Both uploads failed", upload.FirstProblem + "\n" + problem + "\n" + upload.IfItFails, ToolTipIcon.Error);
+        return false;
+    }
 
     // Uploads in the background and swaps what was copied for its link.
-    void UploadToCatbox(Func<string> send, string ifItFails)
+    void TryCatbox(Upload upload)
     {
-        Say(0, "Uploading to Catbox...", "The link will show up here when it's done.", ToolTipIcon.None);
+        if (upload.FirstProblem == null) Say(0, "Uploading to Catbox...", "The link will show up here when it's done.", ToolTipIcon.None);
         ThreadPool.QueueUserWorkItem(delegate
         {
             string link = null, problem = null;
-            try { link = send(); }
+            try { link = upload.ToCatbox(); }
             catch (Exception e) { problem = e.Message; }
             Later(() =>
             {
-                if (link == null) Say(5000, "Upload failed, but " + ifItFails, problem, ToolTipIcon.Error);
-                else
+                if (link == null)
                 {
-                    lastLink = link;
-                    bool copied = TryCopy(new DataObject(DataFormats.UnicodeText, link));
-                    Say(20000, copied ? "Uploaded, link copied" : "Uploaded, but the link couldn't be copied", link, copied ? ToolTipIcon.None : ToolTipIcon.Warning, link);
+                    if (Failed(upload, "Catbox", "Imgur", problem)) TryImgur(upload);
+                    return;
                 }
+                lastLink = link;
+                bool copied = TryCopy(new DataObject(DataFormats.UnicodeText, link));
+                Say(20000, copied ? "Uploaded, link copied" : "Uploaded, but the link couldn't be copied", link, copied ? ToolTipIcon.None : ToolTipIcon.Warning, link);
             });
         });
     }
 
-    // Imgur no longer hands out API keys, so this uses its normal upload page: the snip is already
-    // on the clipboard, so open the page and paste it in.
-    void OpenImgur()
+    // Imgur no longer hands out API keys, so this opens its normal upload page and pastes into it.
+    void TryImgur(Upload upload)
     {
         try { Process.Start("https://imgur.com/upload"); }
         catch (Exception e)
         {
-            Say(4000, "Couldn't open Imgur", e.Message, ToolTipIcon.Error);
+            if (Failed(upload, "Imgur", "Catbox", e.Message)) TryCatbox(upload);
             return;
         }
-        PasteIntoImgur();
+        PasteIntoImgur(upload);
     }
 
     // Presses Ctrl+V once an Imgur page has been in front for a moment. Gives up after 20 seconds.
-    void PasteIntoImgur()
+    void PasteIntoImgur(Upload upload)
     {
         if (pasteTimer != null) pasteTimer.Dispose();
         var timer = pasteTimer = new System.Windows.Forms.Timer { Interval = 100 };
@@ -229,8 +266,16 @@ class App : ApplicationContext
             if (!ready && ++ticks < 200) return;
             timer.Dispose();
             if (pasteTimer == timer) pasteTimer = null;
-            if (ready) SendKeys.SendWait("^v");
-            else Say(5000, "Your snip is copied", "Press Ctrl+V on the Imgur page to upload it.", ToolTipIcon.None);
+            // Copied again right before pasting, so nothing else you copied meanwhile ends up online.
+            if (ready && TryCopy(upload.Copy))
+            {
+                SendKeys.SendWait("^v");
+                Say(upload.FirstProblem == null ? 5000 : 20000, "Pasted into Imgur", "Your link will be on the Imgur page."
+                    + (upload.FirstProblem == null ? "" : "\n" + upload.FirstProblem), ToolTipIcon.None);
+                return;
+            }
+            string problem = ready ? "Another app is using the clipboard." : "The upload page didn't come to the front.";
+            if (Failed(upload, "Imgur", "Catbox", problem)) TryCatbox(upload);
         };
         timer.Start();
     }
@@ -345,7 +390,6 @@ static class Catbox
 
     public static string Upload(Bitmap picture)
     {
-        using (picture)
         using (var stream = new MemoryStream())
         {
             picture.Save(stream, ImageFormat.Png);
@@ -422,13 +466,27 @@ static class Catbox
             file.CopyTo(body);
             body.Write(tail, 0, tail.Length);
         }
-        using (var response = request.GetResponse())
+        using (var response = Answer(request))
         using (var reader = new StreamReader(response.GetResponseStream()))
         {
             string answer = reader.ReadToEnd().Trim();
             if (!answer.StartsWith("https://files.catbox.moe/"))
-                throw new InvalidDataException("Catbox said: " + (answer.Length > 150 ? answer.Substring(0, 150) : answer));
+                throw new InvalidDataException((answer.Length > 150 ? answer.Substring(0, 150) : answer));
             return answer;
+        }
+    }
+
+    // When Catbox refuses an upload, its reason is in the body of the error page.
+    static WebResponse Answer(WebRequest request)
+    {
+        try { return request.GetResponse(); }
+        catch (WebException e)
+        {
+            if (e.Response == null) throw;
+            string reason;
+            using (var reader = new StreamReader(e.Response.GetResponseStream())) reason = reader.ReadToEnd().Trim();
+            if (reason == "" || reason.StartsWith("<")) throw;
+            throw new InvalidDataException(reason.Length > 150 ? reason.Substring(0, 150) : reason, e);
         }
     }
 }
@@ -473,8 +531,8 @@ class Overlay : Form
     Stroke current;
     Rectangle pressed, hovered;
 
-    public event Action CopyFailed, ImgurClicked;
-    public event Action<Bitmap> CatboxClicked;            // the handler disposes the picture
+    public event Action CopyFailed;
+    public event Action<Bitmap> ImgurClicked, CatboxClicked;   // the picture is the handler's to keep
     public event Action<Rectangle, Rectangle> RecordClicked;   // the area and its monitor, in screen coordinates
 
     public Overlay(Rectangle screen)
@@ -736,14 +794,11 @@ class Overlay : Form
         var target = pressed;
         pressed = Rectangle.Empty;
         if (target.IsEmpty || target != ButtonAt(e.Location)) return;
-        if (target == imgurButton)
+        if (target == imgurButton || target == catboxButton)
         {
-            if (Finish(true) && ImgurClicked != null) ImgurClicked();
-        }
-        else if (target == catboxButton)
-        {
+            var clicked = target == imgurButton ? ImgurClicked : CatboxClicked;
             var picture = Result();
-            if (Finish(true) && CatboxClicked != null) CatboxClicked(picture);
+            if (Finish(true) && clicked != null) clicked(picture);
             else picture.Dispose();
         }
         else if (target != undoButton) Finish(target == okButton);
