@@ -1,4 +1,5 @@
 // BetterSnip: press a key, crop, draw on it in red, press the key again, paste it anywhere.
+// Crop with the right button instead and it records a video.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -6,6 +7,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -48,6 +50,7 @@ class App : ApplicationContext
     Keys key = Keys.PrintScreen;
     Overlay overlay;
     KeyPicker picker;
+    Recorder recorder;
     System.Windows.Forms.Timer pasteTimer;
 
     public App(EventWaitHandle snip)
@@ -93,7 +96,7 @@ class App : ApplicationContext
         }
         if (k == key && !ctrl && !otherModifier)
         {
-            Later(() => { if (overlay == null) Open(); else overlay.Finish(true); });
+            Later(() => { if (overlay == null) Open(); else overlay.Finish(true); });   // Open also ends a recording
             return true;
         }
         if (overlay == null || otherModifier) return false;
@@ -106,6 +109,7 @@ class App : ApplicationContext
 
     void Open()
     {
+        if (recorder != null) { recorder.Stop(true); return; }
         if (overlay != null || picker != null) return;
         try { overlay = new Overlay(Screen.FromPoint(Cursor.Position).Bounds); }
         catch (Exception e)   // e.g. the lock screen or a UAC prompt is up
@@ -118,9 +122,53 @@ class App : ApplicationContext
         {
             tray.ShowBalloonTip(4000, "Couldn't copy", "Another app is using the clipboard. Try again.", ToolTipIcon.Error);
         };
-        overlay.UploadClicked += OpenImgur;
+        overlay.ImgurClicked += OpenImgur;
+        overlay.CatboxClicked += UploadToCatbox;
+        overlay.RecordClicked += Record;
         overlay.Show();
         overlay.Activate();
+    }
+
+    void Record(Rectangle area, Rectangle screen)
+    {
+        string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "BetterSnip");
+        recorder = new Recorder(area, screen, folder);
+        recorder.Finished += (path, error) => Later(() => RecordingDone(path, error));
+        recorder.Start();
+    }
+
+    void RecordingDone(string path, Exception error)
+    {
+        recorder = null;
+        if (error != null) tray.ShowBalloonTip(5000, "Couldn't record the screen", error.Message, ToolTipIcon.Error);
+        if (path == null) return;
+        string saved = "Saved as " + Path.GetFileName(path) + " in Videos\\BetterSnip.";
+        if (TryCopy(new DataObject(DataFormats.FileDrop, new[] { path }))) tray.ShowBalloonTip(4000, "Video copied, ready to paste", saved, ToolTipIcon.None);
+        else tray.ShowBalloonTip(5000, "Video saved, but not copied", saved, ToolTipIcon.Warning);
+    }
+
+    static bool TryCopy(DataObject data)
+    {
+        try { Clipboard.SetDataObject(data, true, 10, 50); return true; }
+        catch (ExternalException) { return false; }
+    }
+
+    // Uploads in the background and swaps the copied picture for its link.
+    void UploadToCatbox(Bitmap picture)
+    {
+        tray.ShowBalloonTip(2000, "Uploading to Catbox...", "The link will be copied when it's done.", ToolTipIcon.None);
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            string link = null, problem = null;
+            try { link = Catbox.Upload(picture); }
+            catch (Exception e) { problem = e.Message; }
+            Later(() =>
+            {
+                if (link == null) tray.ShowBalloonTip(5000, "Upload failed, but the picture is still copied", problem, ToolTipIcon.Error);
+                else if (TryCopy(new DataObject(DataFormats.UnicodeText, link))) tray.ShowBalloonTip(4000, "Link copied", link, ToolTipIcon.None);
+                else tray.ShowBalloonTip(10000, "Uploaded, but the link couldn't be copied", link, ToolTipIcon.Warning);
+            });
+        });
     }
 
     // Imgur no longer hands out API keys, so this uses its normal upload page: the snip is already
@@ -172,7 +220,7 @@ class App : ApplicationContext
 
     void PickKey()
     {
-        if (picker != null || overlay != null) return;
+        if (picker != null || overlay != null || recorder != null) return;
         using (picker = new KeyPicker())
         {
             if (picker.ShowDialog() == DialogResult.OK)
@@ -248,6 +296,7 @@ class App : ApplicationContext
         if (disposing)
         {
             waiter.Unregister(null);
+            if (recorder != null) { recorder.Stop(true); recorder.WaitUntilSaved(); }
             if (pasteTimer != null) pasteTimer.Dispose();
             hook.Dispose();
             tray.Dispose();
@@ -257,26 +306,70 @@ class App : ApplicationContext
     }
 }
 
+// Catbox takes uploads without an account or key and answers with a direct link to the file.
+static class Catbox
+{
+    static string address = "https://catbox.moe/user/api.php";
+
+    public static string Upload(Bitmap picture)
+    {
+        byte[] png;
+        using (picture)
+        using (var stream = new MemoryStream())
+        {
+            picture.Save(stream, ImageFormat.Png);
+            png = stream.ToArray();
+        }
+        string boundary = "BetterSnip" + Guid.NewGuid().ToString("N");
+        byte[] head = Encoding.ASCII.GetBytes("--" + boundary + "\r\nContent-Disposition: form-data; name=\"reqtype\"\r\n\r\nfileupload\r\n--" + boundary
+            + "\r\nContent-Disposition: form-data; name=\"fileToUpload\"; filename=\"snip.png\"\r\nContent-Type: image/png\r\n\r\n");
+        byte[] tail = Encoding.ASCII.GetBytes("\r\n--" + boundary + "--\r\n");
+
+        ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;   // off by default in older .NET apps
+        var request = (HttpWebRequest)WebRequest.Create(address);
+        request.Method = "POST";
+        request.UserAgent = "BetterSnip";
+        request.ContentType = "multipart/form-data; boundary=" + boundary;
+        request.ContentLength = head.Length + png.Length + tail.Length;
+        request.ServicePoint.Expect100Continue = false;
+        request.Timeout = 60000;
+        using (var body = request.GetRequestStream())
+            foreach (var part in new[] { head, png, tail }) body.Write(part, 0, part.Length);
+        using (var response = request.GetResponse())
+        using (var reader = new StreamReader(response.GetResponseStream()))
+        {
+            string answer = reader.ReadToEnd().Trim();
+            if (!answer.StartsWith("https://files.catbox.moe/"))
+                throw new InvalidDataException("Catbox said: " + (answer.Length > 150 ? answer.Substring(0, 150) : answer));
+            return answer;
+        }
+    }
+}
+
 // The frozen screenshot covering one monitor. First you drag out a crop (or click for the whole
-// screen), then you draw inside it with the marker and finish with the buttons.
+// screen), then you draw inside it with the marker and finish with the buttons. Cropping with the
+// right button starts a recording instead.
 class Overlay : Form
 {
-    static readonly Color Red = Color.FromArgb(255, 30, 30);
-    static readonly Color Blue = Color.FromArgb(20, 120, 255);
+    const string Hint = "Left drag: picture\nRight drag: video\nJust click: whole screen";
+    static readonly Color Purple = Color.FromArgb(139, 92, 246);
     static readonly Color Green = Color.FromArgb(27, 183, 110);
-    static readonly Color Gray = Color.FromArgb(70, 74, 84);
 
     readonly Bitmap shot, canvas, dimmed;
     readonly List<List<Point>> strokes = new List<List<Point>>();
     readonly float scale, penWidth;
-    Rectangle undoButton, okButton, cancelButton, uploadButton;   // empty until the crop is chosen
+    Rectangle undoButton, okButton, cancelButton, catboxButton, imgurButton;   // empty until the crop is chosen
     bool cropping = true;
     Point? cropStart;
+    MouseButtons cropButton;   // left for a picture, right for a video
+    Rectangle hint;
     Rectangle crop;   // while cropping, the selection so far
     List<Point> current;
     Rectangle pressed, hovered;
 
-    public event Action CopyFailed, UploadClicked;
+    public event Action CopyFailed, ImgurClicked;
+    public event Action<Bitmap> CatboxClicked;            // the handler disposes the picture
+    public event Action<Rectangle, Rectangle> RecordClicked;   // the area and its monitor, in screen coordinates
 
     public Overlay(Rectangle screen)
     {
@@ -289,7 +382,7 @@ class Overlay : Form
         using (var shade = new SolidBrush(Color.FromArgb(120, 0, 0, 0)))
             g.FillRectangle(shade, 0, 0, dimmed.Width, dimmed.Height);
 
-        scale = Math.Max(1f, Math.Min(screen.Width, screen.Height) / 1080f);
+        scale = Buttons.ScaleFor(screen);
         penWidth = 5 * scale;
 
         AutoScaleMode = AutoScaleMode.None;
@@ -300,6 +393,7 @@ class Overlay : Form
         ShowInTaskbar = false;
         Text = "BetterSnip";
         Cursor = Cursors.Cross;
+        PlaceHint(new Point(Cursor.Position.X - screen.X, Cursor.Position.Y - screen.Y));
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Opaque, true);
     }
 
@@ -308,11 +402,9 @@ class Overlay : Form
     {
         if (copy)
         {
-            // Copying before choosing a crop takes the whole screen.
-            var area = crop.IsEmpty ? new Rectangle(Point.Empty, shot.Size) : crop;
             try
             {
-                using (var result = canvas.Clone(area, PixelFormat.Format32bppRgb))
+                using (var result = Result())
                     Clipboard.SetDataObject(new DataObject(DataFormats.Bitmap, result), true, 10, 50);
             }
             catch (ExternalException)
@@ -325,14 +417,21 @@ class Overlay : Form
         return true;
     }
 
+    // Before a crop is chosen that's the whole screen.
+    Bitmap Result()
+    {
+        return canvas.Clone(crop.IsEmpty ? new Rectangle(Point.Empty, shot.Size) : crop, PixelFormat.Format32bppRgb);
+    }
+
     public void Undo()
     {
         if (current != null || cropping) return;
         if (strokes.Count == 0)   // nothing left to undo but the crop itself
         {
             cropping = true;
-            crop = undoButton = okButton = cancelButton = uploadButton = hovered = pressed = Rectangle.Empty;
+            crop = undoButton = okButton = cancelButton = catboxButton = imgurButton = hovered = pressed = Rectangle.Empty;
             Cursor = Cursors.Cross;
+            PlaceHint(PointToClient(Cursor.Position));
             Invalidate();
             return;
         }
@@ -355,8 +454,8 @@ class Overlay : Form
     void DrawSegment(Point a, Point b)
     {
         using (var g = Graphics.FromImage(canvas))
-        using (var pen = new Pen(Red, penWidth))
-        using (var brush = new SolidBrush(Red))
+        using (var pen = new Pen(Buttons.Red, penWidth))
+        using (var brush = new SolidBrush(Buttons.Red))
         {
             g.SetClip(crop);
             g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -391,24 +490,40 @@ class Overlay : Form
         int click = (int)(6 * scale);   // a click can wobble a little
         if (crop.Width <= click && crop.Height <= click) crop = new Rectangle(Point.Empty, shot.Size);
         cropStart = null;
+        if (cropButton == MouseButtons.Right)
+        {
+            var area = crop;
+            area.Offset(Location);
+            var screen = Bounds;
+            Close();
+            if (RecordClicked != null) RecordClicked(area, screen);
+            return;
+        }
         cropping = false;
         PlaceButtons();
         Invalidate();
     }
 
-    // Below the crop if there's room, else above it, else inside its bottom edge.
     void PlaceButtons()
     {
         int size = (int)(60 * scale), gap = (int)(18 * scale);
-        int y = crop.Bottom + gap;
-        if (y + size + gap > shot.Height) y = crop.Top - gap - size;
-        if (y < gap) y = Math.Min(crop.Bottom, shot.Height - (int)(52 * scale)) - gap - size;
-        int width = size * 4 + gap * 5;
-        int x = Math.Max(gap, Math.Min(shot.Width - gap - width, crop.X + (crop.Width - width) / 2));
-        undoButton = new Rectangle(x, y, size, size);
-        okButton = new Rectangle(undoButton.Right + gap, y, size, size);
-        cancelButton = new Rectangle(okButton.Right + gap, y, size, size);
-        uploadButton = new Rectangle(cancelButton.Right + gap * 3, y, size, size);   // set apart: it puts the snip online
+        var spot = Buttons.PlaceNear(crop, new Size(size * 5 + gap * 6, size + Buttons.LabelHeight(scale)), shot.Size, scale);
+        undoButton = new Rectangle(spot.X, spot.Y, size, size);
+        okButton = new Rectangle(undoButton.Right + gap, spot.Y, size, size);
+        cancelButton = new Rectangle(okButton.Right + gap, spot.Y, size, size);
+        catboxButton = new Rectangle(cancelButton.Right + gap * 3, spot.Y, size, size);   // set apart: these put the snip online
+        imgurButton = new Rectangle(catboxButton.Right + gap, spot.Y, size, size);
+    }
+
+    // Beside the cursor, flipped to the other side near the right and bottom edges.
+    void PlaceHint(Point p)
+    {
+        var old = hint;
+        int width = (int)(178 * scale), height = (int)(66 * scale), away = (int)(20 * scale);
+        hint = new Rectangle(p.X + away + width > shot.Width ? p.X - away - width : p.X + away,
+                             p.Y + away + height > shot.Height ? p.Y - away - height : p.Y + away, width, height);
+        Invalidate(Rectangle.Inflate(old, 2, 2));
+        Invalidate(Rectangle.Inflate(hint, 2, 2));
     }
 
     static Rectangle Between(Point a, Point b)
@@ -418,17 +533,24 @@ class Overlay : Form
 
     Rectangle ButtonAt(Point p)
     {
-        foreach (var button in new[] { undoButton, okButton, cancelButton, uploadButton })
-            if (button.Contains(p)) return button;
+        foreach (var button in new[] { undoButton, okButton, cancelButton, catboxButton, imgurButton })
+            if (Buttons.Hit(button, scale).Contains(p)) return button;
         return Rectangle.Empty;
     }
 
-    void InvalidateButtons() { Invalidate(Rectangle.Inflate(Rectangle.Union(undoButton, uploadButton), 12, 12)); }
+    void InvalidateButtons() { Invalidate(Rectangle.Inflate(Buttons.Hit(Rectangle.Union(undoButton, imgurButton), scale), 12, 12)); }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
+        if (cropping)
+        {
+            if (cropStart != null || (e.Button != MouseButtons.Left && e.Button != MouseButtons.Right)) return;
+            cropButton = e.Button;
+            cropStart = e.Location;
+            Invalidate(Rectangle.Inflate(hint, 2, 2));   // hidden while dragging
+            return;
+        }
         if (e.Button != MouseButtons.Left) return;
-        if (cropping) { cropStart = e.Location; return; }
         pressed = ButtonAt(e.Location);
         if (!pressed.IsEmpty) return;
         current = new List<Point>();
@@ -439,7 +561,12 @@ class Overlay : Form
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
-        if (cropping) { if (cropStart != null) DragCrop(e.Location); return; }
+        if (cropping)
+        {
+            if (cropStart != null) DragCrop(e.Location);
+            else PlaceHint(e.Location);
+            return;
+        }
         if (current != null) { AddPoint(e.Location); return; }
         var over = ButtonAt(e.Location);
         if (over == hovered) return;
@@ -450,8 +577,12 @@ class Overlay : Form
 
     protected override void OnMouseUp(MouseEventArgs e)
     {
+        if (cropping)
+        {
+            if (cropStart != null && e.Button == cropButton) EndCrop(e.Location);
+            return;
+        }
         if (e.Button != MouseButtons.Left) return;
-        if (cropping) { if (cropStart != null) EndCrop(e.Location); return; }
         if (current != null)
         {
             // A stroke that never touched the crop is invisible, so don't make undo step through it.
@@ -466,9 +597,15 @@ class Overlay : Form
         var target = pressed;
         pressed = Rectangle.Empty;
         if (target.IsEmpty || target != ButtonAt(e.Location)) return;
-        if (target == uploadButton)
+        if (target == imgurButton)
         {
-            if (Finish(true) && UploadClicked != null) UploadClicked();
+            if (Finish(true) && ImgurClicked != null) ImgurClicked();
+        }
+        else if (target == catboxButton)
+        {
+            var picture = Result();
+            if (Finish(true) && CatboxClicked != null) CatboxClicked(picture);
+            else picture.Dispose();
         }
         else if (target != undoButton) Finish(target == okButton);
         else if (strokes.Count > 0) Undo();   // unlike Ctrl+Z, extra clicks never throw away the crop
@@ -479,23 +616,82 @@ class Overlay : Form
         e.Graphics.DrawImage(dimmed, e.ClipRectangle, e.ClipRectangle, GraphicsUnit.Pixel);
         var bright = Rectangle.Intersect(crop, e.ClipRectangle);
         if (!bright.IsEmpty) e.Graphics.DrawImage(canvas, bright, bright, GraphicsUnit.Pixel);
-        if (!crop.IsEmpty) e.Graphics.DrawRectangle(Pens.White, crop.X - 1, crop.Y - 1, crop.Width + 1, crop.Height + 1);
-        if (cropping || current != null) return;
+        bool video = cropping && cropStart != null && cropButton == MouseButtons.Right;
+        if (!crop.IsEmpty) e.Graphics.DrawRectangle(video ? Pens.Red : Pens.White, crop.X - 1, crop.Y - 1, crop.Width + 1, crop.Height + 1);
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        DrawUndoButton(e.Graphics);
-        DrawButton(e.Graphics, uploadButton, Green, new[] { new PointF(.50f, .74f), new PointF(.50f, .28f) },
-                                                    new[] { new PointF(.30f, .47f), new PointF(.50f, .27f), new PointF(.70f, .47f) });
-        DrawButton(e.Graphics, okButton, Blue, new[] { new PointF(.27f, .53f), new PointF(.43f, .69f), new PointF(.74f, .34f) });
-        DrawButton(e.Graphics, cancelButton, Red, new[] { new PointF(.32f, .32f), new PointF(.68f, .68f) },
-                                                  new[] { new PointF(.68f, .32f), new PointF(.32f, .68f) });
+        if (cropping && cropStart == null)
+            using (var font = new Font("Segoe UI", 14 * scale, FontStyle.Bold, GraphicsUnit.Pixel))
+                Buttons.TextBox(e.Graphics, hint, Hint, font, scale);
+        if (cropping || current != null) return;
+        Buttons.Undo(e.Graphics, undoButton, undoButton == hovered, strokes.Count > 0);
+        Buttons.Check(e.Graphics, okButton, okButton == hovered);
+        Buttons.Cross(e.Graphics, cancelButton, cancelButton == hovered);
+        Buttons.UpArrow(e.Graphics, catboxButton, catboxButton == hovered, Purple);
+        Buttons.UpArrow(e.Graphics, imgurButton, imgurButton == hovered, Green);
+        Buttons.Label(e.Graphics, undoButton, "Undo", scale);
+        Buttons.Label(e.Graphics, okButton, "Copy", scale);
+        Buttons.Label(e.Graphics, cancelButton, "Cancel", scale);
+        Buttons.Label(e.Graphics, catboxButton, "Catbox", scale);
+        Buttons.Label(e.Graphics, imgurButton, "Imgur", scale);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { shot.Dispose(); canvas.Dispose(); dimmed.Dispose(); }
+        base.Dispose(disposing);
+    }
+}
+
+// The round buttons, shared by the drawing screen and the recording bar.
+static class Buttons
+{
+    public static readonly Color Red = Color.FromArgb(255, 30, 30);
+    static readonly Color Blue = Color.FromArgb(20, 120, 255);
+    static readonly Color Gray = Color.FromArgb(70, 74, 84);
+
+    public static float ScaleFor(Rectangle screen) { return Math.Max(1f, Math.Min(screen.Width, screen.Height) / 1080f); }
+
+    public static int LabelHeight(float scale) { return (int)(24 * scale); }
+
+    // The label counts as part of the button.
+    public static Rectangle Hit(Rectangle r, float scale)
+    {
+        if (!r.IsEmpty) r.Height += LabelHeight(scale);
+        return r;
+    }
+
+    // Below the area if there's room, else above it, else inside its bottom edge clear of the taskbar.
+    public static Point PlaceNear(Rectangle area, Size size, Size screen, float scale)
+    {
+        int gap = (int)(18 * scale);
+        int y = area.Bottom + gap;
+        if (y + size.Height + gap > screen.Height) y = area.Top - gap - size.Height;
+        if (y < gap) y = Math.Min(area.Bottom, screen.Height - (int)(52 * scale)) - gap - size.Height;
+        int x = Math.Max(gap, Math.Min(screen.Width - gap - size.Width, area.X + (area.Width - size.Width) / 2));
+        return new Point(x, y);
+    }
+
+    public static void Check(Graphics g, Rectangle r, bool hovered)
+    {
+        Draw(g, r, hovered, Blue, new[] { new PointF(.27f, .53f), new PointF(.43f, .69f), new PointF(.74f, .34f) });
+    }
+
+    public static void Cross(Graphics g, Rectangle r, bool hovered)
+    {
+        Draw(g, r, hovered, Red, new[] { new PointF(.32f, .32f), new PointF(.68f, .68f) },
+                                 new[] { new PointF(.68f, .32f), new PointF(.32f, .68f) });
+    }
+
+    public static void UpArrow(Graphics g, Rectangle r, bool hovered, Color color)
+    {
+        Draw(g, r, hovered, color, new[] { new PointF(.50f, .74f), new PointF(.50f, .28f) },
+                                   new[] { new PointF(.30f, .47f), new PointF(.50f, .27f), new PointF(.70f, .47f) });
     }
 
     // Faded when there is nothing to undo.
-    void DrawUndoButton(Graphics g)
+    public static void Undo(Graphics g, Rectangle r, bool hovered, bool enabled)
     {
-        bool enabled = strokes.Count > 0;
-        var r = undoButton;
-        if (enabled && r == hovered) r.Inflate(r.Width / 16, r.Width / 16);
+        if (enabled && hovered) r.Inflate(r.Width / 16, r.Width / 16);
         var white = Color.FromArgb(enabled ? 255 : 90, Color.White);
         using (var fill = new SolidBrush(Color.FromArgb(enabled ? 255 : 130, Gray)))
         using (var ring = new Pen(white, r.Width / 20f))
@@ -517,9 +713,9 @@ class Overlay : Form
         }
     }
 
-    void DrawButton(Graphics g, Rectangle r, Color color, params PointF[][] lines)
+    static void Draw(Graphics g, Rectangle r, bool hovered, Color color, params PointF[][] lines)
     {
-        if (r == hovered) r.Inflate(r.Width / 16, r.Width / 16);
+        if (hovered) r.Inflate(r.Width / 16, r.Width / 16);
         using (var fill = new SolidBrush(color))
         using (var ring = new Pen(Color.White, r.Width / 20f))
         using (var mark = new Pen(Color.White, r.Width / 9f))
@@ -533,10 +729,35 @@ class Overlay : Form
         }
     }
 
-    protected override void Dispose(bool disposing)
+    public static void Label(Graphics g, Rectangle button, string text, float scale)
     {
-        if (disposing) { shot.Dispose(); canvas.Dispose(); dimmed.Dispose(); }
-        base.Dispose(disposing);
+        using (var font = new Font("Segoe UI", 12.5f * scale, FontStyle.Bold, GraphicsUnit.Pixel))
+        {
+            var size = g.MeasureString(text, font);
+            TextBox(g, new RectangleF(button.X + (button.Width - size.Width) / 2, button.Bottom + 5 * scale, size.Width, size.Height), text, font, scale);
+        }
+    }
+
+    // White text on a dark box, readable over anything.
+    public static void TextBox(Graphics g, RectangleF r, string text, Font font, float scale)
+    {
+        using (var back = new SolidBrush(Color.FromArgb(200, 20, 22, 26)))
+        using (var shape = Rounded(r, 5 * scale))
+            g.FillPath(back, shape);
+        using (var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            g.DrawString(text, font, Brushes.White, r, format);
+    }
+
+    public static GraphicsPath Rounded(RectangleF r, float radius)
+    {
+        var path = new GraphicsPath();
+        float d = radius * 2;
+        path.AddArc(r.X, r.Y, d, d, 180, 90);
+        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
     }
 }
 
