@@ -356,15 +356,35 @@ class Overlay : Form
     static readonly Color Green = Color.FromArgb(27, 183, 110);
 
     readonly Bitmap shot, canvas, dimmed;
-    readonly List<List<Point>> strokes = new List<List<Point>>();
-    readonly float scale, penWidth;
+    static readonly Color[] Palette =   // top row, then bottom row
+    {
+        Buttons.Red, Color.FromArgb(255, 140, 0), Color.FromArgb(255, 221, 0), Color.FromArgb(40, 200, 80), Color.White,
+        Color.FromArgb(20, 120, 255), Color.FromArgb(0, 205, 225), Color.FromArgb(150, 80, 255), Color.FromArgb(255, 80, 180), Color.Black
+    };
+    const float MinPen = 2, MaxPen = 40;
+
+    // Static, so the next snip starts with the pen you used last.
+    static Color penColor = Buttons.Red;
+    static float penSize = 5;   // before scaling
+
+    class Stroke
+    {
+        public readonly List<Point> Points = new List<Point>();
+        public Color Color;
+        public float Width;
+    }
+
+    readonly List<Stroke> strokes = new List<Stroke>();
+    readonly float scale;
+    Rectangle tools, slider, colors;   // the pen settings, left of the buttons
+    bool sizing;                       // dragging the size slider
     Rectangle undoButton, okButton, cancelButton, catboxButton, imgurButton;   // empty until the crop is chosen
     bool cropping = true;
     Point? cropStart;
     MouseButtons cropButton;   // left for a picture, right for a video
     Rectangle hint;
     Rectangle crop;   // while cropping, the selection so far
-    List<Point> current;
+    Stroke current;
     Rectangle pressed, hovered;
 
     public event Action CopyFailed, ImgurClicked;
@@ -382,8 +402,7 @@ class Overlay : Form
         using (var shade = new SolidBrush(Color.FromArgb(120, 0, 0, 0)))
             g.FillRectangle(shade, 0, 0, dimmed.Width, dimmed.Height);
 
-        scale = Buttons.ScaleFor(screen);
-        penWidth = 5 * scale;
+        scale = Math.Min(Buttons.ScaleFor(screen), screen.Width / 840f);   // so the row of buttons always fits
 
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
@@ -429,7 +448,8 @@ class Overlay : Form
         if (strokes.Count == 0)   // nothing left to undo but the crop itself
         {
             cropping = true;
-            crop = undoButton = okButton = cancelButton = catboxButton = imgurButton = hovered = pressed = Rectangle.Empty;
+            sizing = false;
+            crop = tools = slider = colors = undoButton = okButton = cancelButton = catboxButton = imgurButton = hovered = pressed = Rectangle.Empty;
             Cursor = Cursors.Cross;
             PlaceHint(PointToClient(Cursor.Position));
             Invalidate();
@@ -448,18 +468,18 @@ class Overlay : Form
             g.DrawImage(shot, all, all, GraphicsUnit.Pixel);
         }
         foreach (var s in strokes)
-            for (int i = 0; i < s.Count; i++) DrawSegment(s[Math.Max(0, i - 1)], s[i]);
+            for (int i = 0; i < s.Points.Count; i++) DrawSegment(s, s.Points[Math.Max(0, i - 1)], s.Points[i]);
     }
 
-    void DrawSegment(Point a, Point b)
+    void DrawSegment(Stroke s, Point a, Point b)
     {
         using (var g = Graphics.FromImage(canvas))
-        using (var pen = new Pen(Buttons.Red, penWidth))
-        using (var brush = new SolidBrush(Buttons.Red))
+        using (var pen = new Pen(s.Color, s.Width))
+        using (var brush = new SolidBrush(s.Color))
         {
             g.SetClip(crop);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            if (a == b) { g.FillEllipse(brush, a.X - penWidth / 2, a.Y - penWidth / 2, penWidth, penWidth); return; }
+            if (a == b) { g.FillEllipse(brush, a.X - s.Width / 2, a.Y - s.Width / 2, s.Width, s.Width); return; }
             pen.StartCap = pen.EndCap = LineCap.Round;
             g.DrawLine(pen, a, b);
         }
@@ -467,12 +487,13 @@ class Overlay : Form
 
     void AddPoint(Point p)
     {
-        Point from = current.Count == 0 ? p : current[current.Count - 1];
-        if (current.Count > 0 && from == p) return;
-        current.Add(p);
-        DrawSegment(from, p);
+        var points = current.Points;
+        Point from = points.Count == 0 ? p : points[points.Count - 1];
+        if (points.Count > 0 && from == p) return;
+        points.Add(p);
+        DrawSegment(current, from, p);
         var dirty = Between(from, p);
-        dirty.Inflate((int)penWidth + 2, (int)penWidth + 2);
+        dirty.Inflate((int)current.Width + 2, (int)current.Width + 2);
         Invalidate(dirty);
     }
 
@@ -506,9 +527,14 @@ class Overlay : Form
 
     void PlaceButtons()
     {
-        int size = (int)(60 * scale), gap = (int)(18 * scale);
-        var spot = Buttons.PlaceNear(crop, new Size(size * 5 + gap * 6, size + Buttons.LabelHeight(scale)), shot.Size, scale);
-        undoButton = new Rectangle(spot.X, spot.Y, size, size);
+        int size = (int)(60 * scale), gap = (int)(18 * scale), pad = (int)(10 * scale);
+        int sliderWidth = (int)(150 * scale), colorsWidth = (int)(170 * scale);
+        int toolsWidth = pad + sliderWidth + gap + colorsWidth + pad;
+        var spot = Buttons.PlaceNear(crop, new Size(toolsWidth + size * 5 + gap * 8, size + Buttons.LabelHeight(scale)), shot.Size, scale);
+        tools = new Rectangle(spot.X, spot.Y, toolsWidth, size);
+        slider = new Rectangle(tools.X + pad, spot.Y, sliderWidth, size);
+        colors = new Rectangle(slider.Right + gap, spot.Y, colorsWidth, size);
+        undoButton = new Rectangle(tools.Right + gap * 2, spot.Y, size, size);
         okButton = new Rectangle(undoButton.Right + gap, spot.Y, size, size);
         cancelButton = new Rectangle(okButton.Right + gap, spot.Y, size, size);
         catboxButton = new Rectangle(cancelButton.Right + gap * 3, spot.Y, size, size);   // set apart: these put the snip online
@@ -538,7 +564,23 @@ class Overlay : Form
         return Rectangle.Empty;
     }
 
-    void InvalidateButtons() { Invalidate(Rectangle.Inflate(Buttons.Hit(Rectangle.Union(undoButton, imgurButton), scale), 12, 12)); }
+    // The knob sits where the triangle is exactly as tall as the pen is wide.
+    void SlideTo(int x)
+    {
+        float along = Math.Max(0, Math.Min(1, (x - slider.X) / (float)slider.Width));
+        penSize = MinPen + along * (MaxPen - MinPen);
+        InvalidateButtons();
+    }
+
+    void PickColor(Point p)
+    {
+        int columns = Palette.Length / 2;
+        int column = Math.Min(columns - 1, (p.X - colors.X) * columns / colors.Width);
+        penColor = Palette[column + (p.Y < colors.Y + colors.Height / 2 ? 0 : columns)];
+        InvalidateButtons();
+    }
+
+    void InvalidateButtons() { Invalidate(Rectangle.Inflate(Buttons.Hit(Rectangle.Union(tools, imgurButton), scale), 12, 12)); }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
@@ -553,7 +595,14 @@ class Overlay : Form
         if (e.Button != MouseButtons.Left) return;
         pressed = ButtonAt(e.Location);
         if (!pressed.IsEmpty) return;
-        current = new List<Point>();
+        if (Buttons.Hit(tools, scale).Contains(e.Location))
+        {
+            sizing = Rectangle.Inflate(slider, (int)(9 * scale), 0).Contains(e.Location);
+            if (sizing) SlideTo(e.X);
+            else if (colors.Contains(e.Location)) PickColor(e.Location);
+            return;
+        }
+        current = new Stroke { Color = penColor, Width = penSize * scale };
         strokes.Add(current);
         AddPoint(e.Location);
         InvalidateButtons();   // hidden while drawing, so you can draw underneath them
@@ -568,10 +617,11 @@ class Overlay : Form
             return;
         }
         if (current != null) { AddPoint(e.Location); return; }
+        if (sizing) { SlideTo(e.X); return; }
         var over = ButtonAt(e.Location);
+        Cursor = over.IsEmpty && !Buttons.Hit(tools, scale).Contains(e.Location) ? Cursors.Cross : Cursors.Hand;
         if (over == hovered) return;
         hovered = over;
-        Cursor = over.IsEmpty ? Cursors.Cross : Cursors.Hand;
         InvalidateButtons();
     }
 
@@ -587,13 +637,16 @@ class Overlay : Form
         {
             // A stroke that never touched the crop is invisible, so don't make undo step through it.
             bool visible = false;
-            for (int i = 0; i < current.Count; i++)
-                visible |= Rectangle.Inflate(Between(current[Math.Max(0, i - 1)], current[i]), (int)penWidth / 2, (int)penWidth / 2).IntersectsWith(crop);
+            var points = current.Points;
+            int reach = (int)current.Width / 2;
+            for (int i = 0; i < points.Count; i++)
+                visible |= Rectangle.Inflate(Between(points[Math.Max(0, i - 1)], points[i]), reach, reach).IntersectsWith(crop);
             if (!visible) strokes.Remove(current);
             current = null;
             InvalidateButtons();
             return;
         }
+        if (sizing) { sizing = false; return; }
         var target = pressed;
         pressed = Rectangle.Empty;
         if (target.IsEmpty || target != ButtonAt(e.Location)) return;
@@ -623,6 +676,7 @@ class Overlay : Form
             using (var font = new Font("Segoe UI", 14 * scale, FontStyle.Bold, GraphicsUnit.Pixel))
                 Buttons.TextBox(e.Graphics, hint, Hint, font, scale);
         if (cropping || current != null) return;
+        PaintTools(e.Graphics);
         Buttons.Undo(e.Graphics, undoButton, undoButton == hovered, strokes.Count > 0);
         Buttons.Check(e.Graphics, okButton, okButton == hovered);
         Buttons.Cross(e.Graphics, cancelButton, cancelButton == hovered);
@@ -633,6 +687,54 @@ class Overlay : Form
         Buttons.Label(e.Graphics, cancelButton, "Cancel", scale);
         Buttons.Label(e.Graphics, catboxButton, "Catbox", scale);
         Buttons.Label(e.Graphics, imgurButton, "Imgur", scale);
+    }
+
+    void PaintTools(Graphics g)
+    {
+        using (var back = new SolidBrush(Color.FromArgb(200, 20, 22, 26)))
+        using (var shape = Buttons.Rounded(tools, 10 * scale))
+            g.FillPath(back, shape);
+
+        float middle = slider.Y + slider.Height / 2f, thin = MinPen * scale / 2, thick = MaxPen * scale / 2;
+        float knob = slider.X + (penSize - MinPen) / (MaxPen - MinPen) * slider.Width;
+        using (var rest = new SolidBrush(Color.FromArgb(110, 116, 130)))
+        using (var used = new SolidBrush(penColor))
+        using (var edge = new Pen(Color.FromArgb(190, 195, 205), scale))
+        using (var triangle = new GraphicsPath())
+        {
+            triangle.AddPolygon(new[] { new PointF(slider.X, middle - thin), new PointF(slider.Right, middle - thick),
+                                        new PointF(slider.Right, middle + thick), new PointF(slider.X, middle + thin) });
+            g.FillPath(rest, triangle);
+            var state = g.Save();
+            g.SetClip(new RectangleF(slider.X, slider.Y, knob - slider.X, slider.Height), CombineMode.Intersect);
+            g.FillPath(used, triangle);
+            g.Restore(state);
+            g.DrawPath(edge, triangle);   // keeps black visible on the dark panel
+        }
+        using (var grip = Buttons.Rounded(new RectangleF(knob - 4 * scale, middle - 25 * scale, 8 * scale, 50 * scale), 3.5f * scale))
+        using (var outline = new Pen(Color.FromArgb(20, 22, 26), 1.5f * scale))
+        {
+            g.FillPath(Brushes.White, grip);
+            g.DrawPath(outline, grip);
+        }
+
+        int columns = Palette.Length / 2;
+        float cellWidth = colors.Width / (float)columns, cellHeight = colors.Height / 2f;
+        for (int i = 0; i < Palette.Length; i++)
+        {
+            float x = colors.X + (i % columns + .5f) * cellWidth, y = colors.Y + (i / columns + .5f) * cellHeight, radius = 9 * scale;
+            using (var fill = new SolidBrush(Palette[i]))
+            using (var edge = new Pen(Color.FromArgb(150, 155, 165), scale))
+            using (var ring = new Pen(Color.White, 2.5f * scale))
+            {
+                g.FillEllipse(fill, x - radius, y - radius, radius * 2, radius * 2);
+                g.DrawEllipse(edge, x - radius, y - radius, radius * 2, radius * 2);
+                radius += 3.5f * scale;
+                if (Palette[i] == penColor) g.DrawEllipse(ring, x - radius, y - radius, radius * 2, radius * 2);
+            }
+        }
+        Buttons.Label(g, slider, "Size", scale);
+        Buttons.Label(g, colors, "Color", scale);
     }
 
     protected override void Dispose(bool disposing)

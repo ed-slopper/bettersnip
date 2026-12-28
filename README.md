@@ -1,11 +1,13 @@
 # BetterSnip
 
-Press a key, your screen freezes, crop the bit you want, scribble on it in red, press the key again. It's on your clipboard, ready to paste. Crop with the right mouse button instead and it records a video.
+Press a key, your screen freezes, crop the bit you want, scribble on it, press the key again. It's on your clipboard, ready to paste. Crop with the right mouse button instead and it records a video.
 
 - **Print Screen**: grab the screen the mouse is on
 - **Left drag**: crop to the part you want, or just left click to keep the whole screen
 - **Right drag**: record that part as an mp4, or just right click to record the whole screen
-- **Drag again**: draw inside it with the red marker
+- **Drag again**: draw inside it with the marker
+- **Triangle slider**: how thick the marker is
+- **Color dots**: ten marker colors. Your size and color stick until you quit BetterSnip
 - **Print Screen again, or the blue ✓**: copy it and close
 - **Red ✗**: close without copying
 - **Gray ↶**: undo the last stroke
