@@ -11,7 +11,7 @@ using System.Windows.Forms;
 
 class Recorder
 {
-    const int FramesPerSecond = 30;
+    public const int FramesPerSecond = 30;
     const long Second = 10000000;   // Media Foundation counts in 100 ns units
 
     readonly Rectangle area;
@@ -20,6 +20,8 @@ class Recorder
     readonly RecordFrame frame;
     readonly RecordBar bar;
     volatile bool stopping, keep;
+
+    public bool Upload { get; private set; }   // ended with the Catbox button
 
     // Path of the finished video (null if discarded or failed) and the error, if any. Raised off the UI thread.
     public event Action<string, Exception> Finished;
@@ -31,6 +33,7 @@ class Recorder
         frame = new RecordFrame(area, screen);
         bar = new RecordBar(area, screen);
         bar.Done += Stop;
+        bar.CatboxClicked += delegate { Upload = true; Stop(true); };
         thread = new Thread(Run) { Name = "Recorder" };
     }
 
@@ -191,17 +194,18 @@ class RecordFrame : RecordOverlay
     }
 }
 
-// The time so far, a check to finish and an X to throw the video away. Drag it if it's in the way.
+// The time so far, a check to finish, an X to throw the video away and an arrow to finish and upload. Drag it if it's in the way.
 class RecordBar : RecordOverlay
 {
     readonly float scale;
-    readonly Rectangle ok, cancel;
+    readonly Rectangle ok, cancel, catbox;
     readonly Stopwatch clock = Stopwatch.StartNew();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 250 };
     Rectangle pressed, hovered;
     Point? dragFrom;
 
     public event Action<bool> Done;
+    public event Action CatboxClicked;
 
     public RecordBar(Rectangle area, Rectangle screen) : base(Place(area, screen))
     {
@@ -209,6 +213,7 @@ class RecordBar : RecordOverlay
         int size = (int)(44 * scale), y = (int)(10 * scale);
         ok = new Rectangle((int)(98 * scale), y, size, size);
         cancel = new Rectangle((int)(164 * scale), y, size, size);
+        catbox = new Rectangle((int)(248 * scale), y, size, size);   // set apart: this puts the video online
         BackColor = Color.FromArgb(32, 34, 40);
         using (var shape = Buttons.Rounded(new Rectangle(Point.Empty, Size), 14 * scale)) Region = new Region(shape);
         timer.Tick += delegate { Invalidate(); };
@@ -218,7 +223,7 @@ class RecordBar : RecordOverlay
     static Rectangle Place(Rectangle area, Rectangle screen)
     {
         float scale = Buttons.ScaleFor(screen);
-        var size = new Size((int)(226 * scale), (int)(82 * scale));
+        var size = new Size((int)(310 * scale), (int)(82 * scale));
         area.Offset(-screen.X, -screen.Y);
         var spot = Buttons.PlaceNear(area, size, screen.Size, scale);
         spot.Offset(screen.Location);
@@ -227,7 +232,7 @@ class RecordBar : RecordOverlay
 
     Rectangle ButtonAt(Point p)
     {
-        foreach (var b in new[] { ok, cancel }) if (Buttons.Hit(b, scale).Contains(p)) return b;
+        foreach (var b in new[] { ok, cancel, catbox }) if (Buttons.Hit(b, scale).Contains(p)) return b;
         return Rectangle.Empty;
     }
 
@@ -254,7 +259,9 @@ class RecordBar : RecordOverlay
         dragFrom = null;
         var target = pressed;
         pressed = Rectangle.Empty;
-        if (!target.IsEmpty && target == ButtonAt(e.Location) && Done != null) Done(target == ok);
+        if (target.IsEmpty || target != ButtonAt(e.Location)) return;
+        if (target == catbox) { if (CatboxClicked != null) CatboxClicked(); }
+        else if (Done != null) Done(target == ok);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -268,8 +275,10 @@ class RecordBar : RecordOverlay
             g.DrawString((int)clock.Elapsed.TotalMinutes + clock.Elapsed.ToString(@"\:ss"), font, Brushes.White, 34 * scale, middle, format);
         Buttons.Check(g, ok, ok == hovered);
         Buttons.Cross(g, cancel, cancel == hovered);
+        Buttons.UpArrow(g, catbox, catbox == hovered, Buttons.Purple);
         Buttons.Label(g, ok, "Done", scale);
         Buttons.Label(g, cancel, "Discard", scale);
+        Buttons.Label(g, catbox, "Catbox", scale);
     }
 
     protected override void Dispose(bool disposing)
@@ -293,11 +302,18 @@ class Mp4Writer : IDisposable
     static readonly Guid Video = new Guid("73646976-0000-0010-8000-00aa00389b71");
     static readonly Guid H264 = new Guid("34363248-0000-0010-8000-00aa00389b71");
     static readonly Guid Rgb32 = new Guid("00000016-0000-0010-8000-00aa00389b71");
+    static readonly Guid Nv12 = new Guid("3231564e-0000-0010-8000-00aa00389b71");
+    static readonly Guid ResizeWhileReading = new Guid("0f81da2c-b537-4672-a8b2-a681b17307a3");   // MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING
+    static readonly Guid Duration = new Guid("6c990d33-bb8e-477a-8598-0d5d96fcd88a");
+    const int FirstVideo = unchecked((int)0xFFFFFFFC), WholeFile = -1;
 
     readonly int width, height, stream;
     IMFSinkWriter writer;
 
     public Mp4Writer(string path, int width, int height, int fps)
+        : this(path, width, height, fps, (int)Math.Max(1000000, Math.Min(20000000, (long)width * height * fps / 8)), Rgb32) { }
+
+    Mp4Writer(string path, int width, int height, int fps, int bitrate, Guid frames)
     {
         this.width = width;
         this.height = height;
@@ -305,11 +321,11 @@ class Mp4Writer : IDisposable
         try
         {
             MFCreateSinkWriterFromURL(path, IntPtr.Zero, IntPtr.Zero, out writer);
-            var output = NewType(H264, fps);
-            output.SetUINT32(Bitrate, (int)Math.Max(1000000, Math.Min(20000000, (long)width * height * fps / 8)));
+            var output = NewType(H264, width, height, fps);
+            output.SetUINT32(Bitrate, bitrate);
             writer.AddStream(output, out stream);
-            var input = NewType(Rgb32, fps);
-            input.SetUINT32(Stride, width * 4);   // positive: top row first
+            var input = NewType(frames, width, height, fps);
+            if (frames == Rgb32) input.SetUINT32(Stride, width * 4);   // positive: top row first
             writer.SetInputMediaType(stream, input, IntPtr.Zero);
             writer.BeginWriting();
             Marshal.ReleaseComObject(output);
@@ -318,7 +334,7 @@ class Mp4Writer : IDisposable
         catch { Dispose(); throw; }
     }
 
-    IMFMediaType NewType(Guid subtype, int fps)
+    static IMFMediaType NewType(Guid subtype, int width, int height, int fps)
     {
         IMFMediaType type;
         MFCreateMediaType(out type);
@@ -362,6 +378,64 @@ class Mp4Writer : IDisposable
 
     public void Finish() { writer.FinalizeFile(); }
 
+    // Copies a video at a lower quality that still looks fine for a screen recording: at most 1920 pixels
+    // on the long side and about 3 Mbit/s at 1080p. Long videos go lower than that, to fit in maxBytes.
+    public static void Shrink(string from, string to, int fps, long maxBytes)
+    {
+        IMFSourceReader reader = null;
+        IMFMediaType options = null, original = null, wanted = null;
+        MFStartup(0x20070, 0);
+        try
+        {
+            MFCreateMediaType(out options);   // a media type is also a plain list of attributes
+            options.SetUINT32(ResizeWhileReading, 1);
+            MFCreateSourceReaderFromURL(from, options, out reader);
+            PropVariant length;
+            reader.GetPresentationAttribute(WholeFile, Duration, out length);
+            reader.GetNativeMediaType(FirstVideo, 0, out original);
+            long size;
+            original.GetUINT64(FrameSize, out size);
+            int bitrate;
+            var small = Plan(new Size((int)(size >> 32), (int)size), length.Value / 1e7, maxBytes, out bitrate);
+
+            wanted = NewType(Nv12, small.Width, small.Height, fps);
+            reader.SetCurrentMediaType(FirstVideo, IntPtr.Zero, wanted);
+            using (var writer = new Mp4Writer(to, small.Width, small.Height, fps, bitrate, Nv12))
+            {
+                while (true)
+                {
+                    int stream, flags;
+                    long time;
+                    IMFSample sample;
+                    reader.ReadSample(FirstVideo, 0, out stream, out flags, out time, out sample);
+                    if (sample != null)
+                    {
+                        try { writer.writer.WriteSample(writer.stream, sample); }
+                        finally { Marshal.ReleaseComObject(sample); }
+                    }
+                    if ((flags & 2) != 0) break;   // end of the video
+                }
+                writer.Finish();
+            }
+        }
+        finally
+        {
+            foreach (object o in new object[] { reader, options, original, wanted }) if (o != null) Marshal.ReleaseComObject(o);
+            MFShutdown();
+        }
+    }
+
+    static Size Plan(Size size, double seconds, long maxBytes, out int bitrate)
+    {
+        double fits = maxBytes * 8 * 0.9 / Math.Max(1, seconds);
+        if (fits < 200000) throw new InvalidDataException("The video is too long to shrink enough.");
+        double factor = Math.Min(1, 1920.0 / Math.Max(size.Width, size.Height));
+        double good = Math.Max(500000, size.Width * factor * size.Height * factor * 1.5);
+        bitrate = (int)Math.Min(good, fits);
+        if (bitrate < good / 2.5) factor *= Math.Sqrt(bitrate * 2.5 / good);   // smaller and sharp beats big and blocky
+        return new Size(Math.Max(64, (int)(size.Width * factor) & ~1), Math.Max(64, (int)(size.Height * factor) & ~1));
+    }
+
     public void Dispose()
     {
         if (writer != null) Marshal.ReleaseComObject(writer);
@@ -376,13 +450,19 @@ class Mp4Writer : IDisposable
     [DllImport("mfplat.dll", PreserveSig = false)] static extern void MFCreateMemoryBuffer(int bytes, out IMFMediaBuffer buffer);
     [DllImport("mfreadwrite.dll", PreserveSig = false, CharSet = CharSet.Unicode)]
     static extern void MFCreateSinkWriterFromURL(string path, IntPtr stream, IntPtr attributes, out IMFSinkWriter writer);
+    [DllImport("mfreadwrite.dll", PreserveSig = false, CharSet = CharSet.Unicode)]
+    static extern void MFCreateSourceReaderFromURL(string path, IMFMediaType attributes, out IMFSourceReader reader);
     [DllImport("kernel32.dll", EntryPoint = "RtlMoveMemory")] static extern void CopyMemory(IntPtr to, IntPtr from, UIntPtr bytes);
+
+    [StructLayout(LayoutKind.Explicit, Size = 24)] struct PropVariant { [FieldOffset(8)] public long Value; }
 
     // COM calls go by position, so unused methods are kept as numbered placeholders and the unused tail is left off.
     [ComImport, Guid("44ae0fa8-ea31-4109-8d2e-4cae4997c555"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IMFMediaType
     {
-        void _1(); void _2(); void _3(); void _4(); void _5(); void _6(); void _7(); void _8(); void _9();
+        void _1(); void _2(); void _3(); void _4(); void _5();
+        void GetUINT64([MarshalAs(UnmanagedType.LPStruct)] Guid key, out long value);
+        void _7(); void _8(); void _9();
         void _10(); void _11(); void _12(); void _13(); void _14(); void _15(); void _16(); void _17(); void _18();
         void SetUINT32([MarshalAs(UnmanagedType.LPStruct)] Guid key, int value);
         void SetUINT64([MarshalAs(UnmanagedType.LPStruct)] Guid key, long value);
@@ -411,6 +491,19 @@ class Mp4Writer : IDisposable
         void Unlock();
         void GetCurrentLength();
         void SetCurrentLength(int length);
+    }
+
+    [ComImport, Guid("70ae66f2-c809-4e4f-8915-bdcb406b7993"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMFSourceReader
+    {
+        void GetStreamSelection(); void SetStreamSelection();
+        void GetNativeMediaType(int stream, int index, out IMFMediaType type);
+        void GetCurrentMediaType();
+        void SetCurrentMediaType(int stream, IntPtr reserved, IMFMediaType type);
+        void SetCurrentPosition();
+        void ReadSample(int stream, int control, out int actualStream, out int flags, out long time, out IMFSample sample);
+        void Flush(); void GetServiceForStream();
+        void GetPresentationAttribute(int stream, [MarshalAs(UnmanagedType.LPStruct)] Guid key, out PropVariant value);
     }
 
     [ComImport, Guid("3137f1cd-fe5e-4805-a5d8-fb477448cb3d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

@@ -133,17 +133,19 @@ class App : ApplicationContext
     {
         string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "BetterSnip");
         recorder = new Recorder(area, screen, folder);
-        recorder.Finished += (path, error) => Later(() => RecordingDone(path, error));
+        recorder.Finished += (path, error) => Later(() => RecordingDone(path, error, recorder.Upload));
         recorder.Start();
     }
 
-    void RecordingDone(string path, Exception error)
+    void RecordingDone(string path, Exception error, bool upload)
     {
         recorder = null;
         if (error != null) tray.ShowBalloonTip(5000, "Couldn't record the screen", error.Message, ToolTipIcon.Error);
         if (path == null) return;
         string saved = "Saved as " + Path.GetFileName(path) + " in Videos\\BetterSnip.";
-        if (TryCopy(new DataObject(DataFormats.FileDrop, new[] { path }))) tray.ShowBalloonTip(4000, "Video copied, ready to paste", saved, ToolTipIcon.None);
+        bool copied = TryCopy(new DataObject(DataFormats.FileDrop, new[] { path }));
+        if (upload) UploadToCatbox(() => Catbox.UploadVideo(path), copied ? "the video is still copied" : "the video is in Videos\\BetterSnip");
+        else if (copied) tray.ShowBalloonTip(4000, "Video copied, ready to paste", saved, ToolTipIcon.None);
         else tray.ShowBalloonTip(5000, "Video saved, but not copied", saved, ToolTipIcon.Warning);
     }
 
@@ -153,18 +155,20 @@ class App : ApplicationContext
         catch (ExternalException) { return false; }
     }
 
-    // Uploads in the background and swaps the copied picture for its link.
-    void UploadToCatbox(Bitmap picture)
+    void UploadToCatbox(Bitmap picture) { UploadToCatbox(() => Catbox.Upload(picture), "the picture is still copied"); }
+
+    // Uploads in the background and swaps what was copied for its link.
+    void UploadToCatbox(Func<string> send, string ifItFails)
     {
         tray.ShowBalloonTip(2000, "Uploading to Catbox...", "The link will be copied when it's done.", ToolTipIcon.None);
         ThreadPool.QueueUserWorkItem(delegate
         {
             string link = null, problem = null;
-            try { link = Catbox.Upload(picture); }
+            try { link = send(); }
             catch (Exception e) { problem = e.Message; }
             Later(() =>
             {
-                if (link == null) tray.ShowBalloonTip(5000, "Upload failed, but the picture is still copied", problem, ToolTipIcon.Error);
+                if (link == null) tray.ShowBalloonTip(5000, "Upload failed, but " + ifItFails, problem, ToolTipIcon.Error);
                 else if (TryCopy(new DataObject(DataFormats.UnicodeText, link))) tray.ShowBalloonTip(4000, "Link copied", link, ToolTipIcon.None);
                 else tray.ShowBalloonTip(10000, "Uploaded, but the link couldn't be copied", link, ToolTipIcon.Warning);
             });
@@ -311,18 +315,72 @@ static class Catbox
 {
     static string address = "https://catbox.moe/user/api.php";
 
+    const long MaxBytes = 200000000;      // Catbox's limit
+    const long ShrinkAbove = 10000000;    // smaller videos upload quickly as they are
+    static readonly object oneAtATime = new object();   // they share the temporary file
+
     public static string Upload(Bitmap picture)
     {
-        byte[] png;
         using (picture)
         using (var stream = new MemoryStream())
         {
             picture.Save(stream, ImageFormat.Png);
-            png = stream.ToArray();
+            stream.Position = 0;
+            return Upload(stream, "snip.png", "image/png");
         }
+    }
+
+    // Big videos are shrunk into a temporary copy first. The original is never touched.
+    public static string UploadVideo(string path)
+    {
+        lock (oneAtATime)
+        {
+            string small = Path.Combine(Path.GetTempPath(), "BetterSnip upload.mp4");
+            try
+            {
+                string best = path;
+                if (new FileInfo(path).Length > ShrinkAbove)
+                {
+                    try
+                    {
+                        ShrinkToFit(path, small, MaxBytes);
+                        if (new FileInfo(small).Length < new FileInfo(path).Length) best = small;
+                    }
+                    catch (Exception) { if (new FileInfo(path).Length > MaxBytes) throw; }   // else the original will do
+                }
+                using (var stream = File.OpenRead(best))
+                {
+                    if (stream.Length > MaxBytes) throw new InvalidDataException("The video is over Catbox's 200 MB limit.");
+                    return Upload(stream, "snip.mp4", "video/mp4");
+                }
+            }
+            finally
+            {
+                try { File.Delete(small); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
+
+    // The encoder can overshoot when the target is tight, so aim lower by as much as it missed.
+    static void ShrinkToFit(string from, string to, long maxBytes)
+    {
+        long aim = maxBytes;
+        for (int tries = 0; tries < 3; tries++)
+        {
+            Mp4Writer.Shrink(from, to, Recorder.FramesPerSecond, aim);
+            long got = new FileInfo(to).Length;
+            if (got <= maxBytes) return;
+            aim = (long)(aim * 0.9 * maxBytes / got);
+        }
+    }
+
+    static string Upload(Stream file, string name, string type)
+    {
         string boundary = "BetterSnip" + Guid.NewGuid().ToString("N");
         byte[] head = Encoding.ASCII.GetBytes("--" + boundary + "\r\nContent-Disposition: form-data; name=\"reqtype\"\r\n\r\nfileupload\r\n--" + boundary
-            + "\r\nContent-Disposition: form-data; name=\"fileToUpload\"; filename=\"snip.png\"\r\nContent-Type: image/png\r\n\r\n");
+            + "\r\nContent-Disposition: form-data; name=\"fileToUpload\"; filename=\"" + name + "\"\r\nContent-Type: " + type + "\r\n\r\n");
         byte[] tail = Encoding.ASCII.GetBytes("\r\n--" + boundary + "--\r\n");
 
         ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;   // off by default in older .NET apps
@@ -330,11 +388,16 @@ static class Catbox
         request.Method = "POST";
         request.UserAgent = "BetterSnip";
         request.ContentType = "multipart/form-data; boundary=" + boundary;
-        request.ContentLength = head.Length + png.Length + tail.Length;
+        request.ContentLength = head.Length + file.Length + tail.Length;
+        request.AllowWriteStreamBuffering = false;   // send as we read, so the timeout doesn't cover the whole upload
         request.ServicePoint.Expect100Continue = false;
-        request.Timeout = 60000;
+        request.Timeout = 120000;
         using (var body = request.GetRequestStream())
-            foreach (var part in new[] { head, png, tail }) body.Write(part, 0, part.Length);
+        {
+            body.Write(head, 0, head.Length);
+            file.CopyTo(body);
+            body.Write(tail, 0, tail.Length);
+        }
         using (var response = request.GetResponse())
         using (var reader = new StreamReader(response.GetResponseStream()))
         {
@@ -352,7 +415,6 @@ static class Catbox
 class Overlay : Form
 {
     const string Hint = "Left drag: picture\nRight drag: video\nJust click: whole screen";
-    static readonly Color Purple = Color.FromArgb(139, 92, 246);
     static readonly Color Green = Color.FromArgb(27, 183, 110);
 
     readonly Bitmap shot, canvas, dimmed;
@@ -680,7 +742,7 @@ class Overlay : Form
         Buttons.Undo(e.Graphics, undoButton, undoButton == hovered, strokes.Count > 0);
         Buttons.Check(e.Graphics, okButton, okButton == hovered);
         Buttons.Cross(e.Graphics, cancelButton, cancelButton == hovered);
-        Buttons.UpArrow(e.Graphics, catboxButton, catboxButton == hovered, Purple);
+        Buttons.UpArrow(e.Graphics, catboxButton, catboxButton == hovered, Buttons.Purple);
         Buttons.UpArrow(e.Graphics, imgurButton, imgurButton == hovered, Green);
         Buttons.Label(e.Graphics, undoButton, "Undo", scale);
         Buttons.Label(e.Graphics, okButton, "Copy", scale);
@@ -748,6 +810,7 @@ class Overlay : Form
 static class Buttons
 {
     public static readonly Color Red = Color.FromArgb(255, 30, 30);
+    public static readonly Color Purple = Color.FromArgb(139, 92, 246);
     static readonly Color Blue = Color.FromArgb(20, 120, 255);
     static readonly Color Gray = Color.FromArgb(70, 74, 84);
 

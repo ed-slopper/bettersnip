@@ -16,7 +16,9 @@ Press a key, your screen freezes, crop the bit you want, scribble on it, press t
 
 Anyone with the link can see what you upload, and without an account you can't delete it from Catbox yourself.
 
-While recording, press **Print Screen** again or **Done** to finish. The video goes on your clipboard as a file, so you can paste it straight into a chat, and is saved in `Videos\BetterSnip`. **Discard** throws it away. The red outline and the little bar don't show up in the video (on Windows 10 version 2004 or later). There's no sound.
+While recording, press **Print Screen** again or **Done** to finish. The video goes on your clipboard as a file, so you can paste it straight into a chat, and is saved in `Videos\BetterSnip`. **Discard** throws it away. **Catbox** finishes it, uploads it in the background and copies the link instead. The red outline and the little bar don't show up in the video (on Windows 10 version 2004 or later). There's no sound.
+
+Videos over 10 MB are shrunk before uploading: at most 1920 pixels on the long side and about 3 Mbit/s at 1080p, or less if a long one wouldn't fit Catbox's 200 MB limit. The video in `Videos\BetterSnip` keeps its full quality.
 
 Also: `Ctrl+Z` undoes the last stroke (or the crop, if you haven't drawn anything), `Enter` or `Ctrl+C` copies, `Esc` cancels.
 
